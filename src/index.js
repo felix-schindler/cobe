@@ -16,6 +16,7 @@ const ARC_VERT = __ARC_VERT__
 const ARC_FRAG = __ARC_FRAG__
 
 const GLOBE_R = 0.8
+const UNDEFINED = undefined
 
 /**
  * Convert lat/lon to 3D position on unit sphere
@@ -83,6 +84,7 @@ export default (canvas, opts) => {
   let offsetOpt = opts.offset || [0, 0]
   let scaleOpt = opts.scale || 1
   let markerElevation = opts.markerElevation ?? 0.05
+  let flatten = opts.flatten || 0
 
   // Create shader programs
   const globeProgram = createProgram(gl, GLOBE_VERT, GLOBE_FRAG)
@@ -126,6 +128,7 @@ export default (canvas, opts) => {
     GLOBE_F_renderParams,
     GLOBE_F_mapBaseBrightness,
     GLOBE_F_uTexture,
+    GLOBE_F_flatten,
   ])
 
   // Marker uniforms
@@ -137,6 +140,7 @@ export default (canvas, opts) => {
     MARKER_offset,
     MARKER_markerColor,
     MARKER_markerElevation,
+    MARKER_flatten,
   ])
 
   // Marker attributes
@@ -157,6 +161,7 @@ export default (canvas, opts) => {
     ARC_offset,
     ARC_arcColor,
     ARC_markerElevation,
+    ARC_flatten,
   ])
 
   // Arc attributes
@@ -168,6 +173,7 @@ export default (canvas, opts) => {
     ARC_aArcWidth,
     ARC_aArcColor,
     ARC_aHasColor,
+    ARC_aArcProgress,
   ])
 
   // Globe attribute
@@ -234,6 +240,15 @@ export default (canvas, opts) => {
   }
 
   /**
+   * Drawn range of an arc: `progress` is an end point (drawn from the start)
+   * or a [start, end] range, from 0 at `from` to 1 at `to`
+   * @returns {[number, number]}
+   */
+  function progressRange({ progress }) {
+    return progress?.length ? progress : [0, progress ?? 1]
+  }
+
+  /**
    * Update arc instance data
    */
   // Track valid arc count (arcs with resolved endpoints)
@@ -243,8 +258,8 @@ export default (canvas, opts) => {
     arcs = newArcs
     validArcCount = arcs.length
 
-    // 12 floats per arc: from(3), to(3), height, width, color(3), hasColor
-    const arcData = new Float32Array(arcs.length * 12)
+    // 14 floats per arc: from(3), to(3), height, width, color(3), hasColor, progress(2)
+    const arcData = new Float32Array(arcs.length * 14)
 
     arcs.forEach((arc, i) => {
       arcData.set(
@@ -255,8 +270,9 @@ export default (canvas, opts) => {
           arcWidth * 0.005,
           ...(arc.color || [0, 0, 0]),
           arc.color ? 1 : 0,
+          ...progressRange(arc),
         ],
-        i * 12,
+        i * 14,
       )
     })
 
@@ -265,31 +281,62 @@ export default (canvas, opts) => {
   }
 
   /**
-   * Apply rotation to a 3D point (same rotation as marker/arc shaders)
-   * Uses rot * p (matrix times column vector) for world-to-view transformation
+   * Rotate a world-space point by yaw only (same as rotate(0, phi) * p in
+   * shaders); tilt is applied after flattening
    * @param {[number, number, number]} p
-   * @param {number} theta
-   * @param {number} phi
    * @returns {[number, number, number]}
    */
-  function applyRotation(p) {
-    const cx = Math.cos(theta)
-    const cy = Math.cos(phi)
-    const sx = Math.sin(theta)
-    const sy = Math.sin(phi)
+  function rotate(p) {
+    const c = cos(phi)
+    const s = sin(phi)
+    return [c * p[0] + s * p[2], p[1], c * p[2] - s * p[0]]
+  }
 
+  /**
+   * Project a yawed point onto the flattened surface, tilt it, and map it to
+   * normalized canvas coordinates (mirrors project() in arc.glslx)
+   * @param {[number, number, number]} v - yawed point
+   * @param {number} [lonRef] - unwrap longitude around this value
+   */
+  function toScreen(v, lonRef = Math.atan2(v[0], v[2])) {
+    const f = Math.max(1 - flatten, 0.01)
+    const R = GLOBE_R / f
+    const tilt = theta * f
+    const cT = cos(tilt)
+    const sT = sin(tilt)
+    const h = Math.hypot(...v)
+    const lon = lonRef + ((Math.atan2(v[0], v[2]) - lonRef + 3 * PI) % (2 * PI)) - PI
+    const a = f * Math.asin(v[1] / h)
+    const b = f * lon
+    const k = R + h - GLOBE_R
+    const nx = cos(a) * sin(b) * k
+    const ny = sin(a) * k
+    const nz = cos(a) * cos(b) * k
+    const y = cT * ny - sT * (nz + GLOBE_R - R)
+    const scale = getScale()
+
+    return {
+      x: ((nx / (canvas.width / canvas.height)) * scale + (offsetOpt[0] * scale * dpr) / canvas.width + 1) / 2,
+      y: (-y * scale + (offsetOpt[1] * scale * dpr) / canvas.height + 1) / 2,
+      // Facing the viewer or outside the silhouette, and not past the map edge
+      visible:
+        (sT * ny + cT * nz >= 0 || Math.hypot(nx, y - sT * (R - GLOBE_R)) >= R) &&
+        (f >= 0.5 || Math.abs(lon) <= PI),
+    }
+  }
+
+  /**
+   * Scale with the flattening shape fit into the canvas like
+   * `object-fit: contain`, relative to how the globe fits (so flatten 0 is
+   * unchanged)
+   */
+  function getScale() {
+    const s = Math.max(1 - flatten, 0.01)
     const aspect = canvas.width / canvas.height
-
-    // Rotated coordinates
-    const rx = cy * p[0] + sy * p[2]
-    const ry = sy * sx * p[0] + cx * p[1] - cy * sx * p[2]
-    const rz = -sy * cx * p[0] + sx * p[1] + cy * cx * p[2]
-
-    return [
-      ((rx / aspect) * scaleOpt + offsetOpt[0] * scaleOpt * dpr / canvas.width + 1) / 2,
-      (-ry * scaleOpt + offsetOpt[1] * scaleOpt * dpr / canvas.height + 1) / 2,
-      rz >= 0 || rx * rx + ry * ry >= 0.64, // visible if in front OR outside globe silhouette
-    ]
+    // Half width and half height of the shape, in globe radii
+    const w = sin(Math.min(s * PI, PI / 2)) / s
+    const h = sin((s * PI) / 2) / s
+    return (scaleOpt * Math.min(aspect / w, 1 / h)) / Math.min(aspect, 1)
   }
 
   /**
@@ -298,10 +345,7 @@ export default (canvas, opts) => {
   function project(location) {
     const pos3D = latLonTo3D(location)
     const r = GLOBE_R + markerElevation
-    const elevatedPos = [pos3D[0] * r, pos3D[1] * r, pos3D[2] * r]
-
-    const rotated = applyRotation(elevatedPos)
-    return { x: rotated[0], y: rotated[1], visible: rotated[2] }
+    return toScreen(rotate([pos3D[0] * r, pos3D[1] * r, pos3D[2] * r]))
   }
 
   /**
@@ -323,8 +367,15 @@ export default (canvas, opts) => {
     const s =
       0.25 * (GLOBE_R + markerElevation) +
       (0.5 * (GLOBE_R + arcHeight + markerElevation)) / len
-    const rotated = applyRotation([midSum[0] * s, midSum[1] * s, midSum[2] * s])
-    return { x: rotated[0], y: rotated[1], visible: rotated[2] }
+    const fromV = rotate(fromDir)
+    const pos = toScreen(
+      rotate([midSum[0] * s, midSum[1] * s, midSum[2] * s]),
+      Math.atan2(fromV[0], fromV[2]),
+    )
+    // Hidden until the drawn part of the arc reaches its midpoint
+    const [start, end] = progressRange(arc)
+    pos.visible &&= start <= 0.5 && end >= 0.5
+    return pos
   }
 
   /**
@@ -358,7 +409,6 @@ export default (canvas, opts) => {
     }
   }
 
-  const UNDEFINED = undefined
 
   // Anchor elements
   const wrapper = document.createElement('div')
@@ -403,6 +453,9 @@ export default (canvas, opts) => {
     if (state.scale != UNDEFINED) scaleOpt = state.scale
     if (state.markerElevation != UNDEFINED)
       markerElevation = state.markerElevation
+    if (state.flatten != UNDEFINED) flatten = state.flatten
+
+    const scale = getScale()
 
     // Update anchor positions
     anchorManager.m(markers, project)
@@ -440,7 +493,7 @@ export default (canvas, opts) => {
     )
     gl.uniform2f(globeUniforms[GLOBE_F_rotation], phi, theta)
     gl.uniform1f(globeUniforms[GLOBE_F_dots], mapSamples)
-    gl.uniform1f(globeUniforms[GLOBE_F_scale], scaleOpt)
+    gl.uniform1f(globeUniforms[GLOBE_F_scale], scale)
     gl.uniform2f(
       globeUniforms[GLOBE_F_offset],
       offsetOpt[0] * dpr,
@@ -457,6 +510,7 @@ export default (canvas, opts) => {
     )
     gl.uniform1f(globeUniforms[GLOBE_F_mapBaseBrightness], mapBaseBrightness)
     gl.uniform1i(globeUniforms[GLOBE_F_uTexture], 0)
+    gl.uniform1f(globeUniforms[GLOBE_F_flatten], flatten)
 
     // Bind texture to unit 0
     gl.activeTexture(gl.TEXTURE0)
@@ -487,7 +541,7 @@ export default (canvas, opts) => {
 
       // Bind instance buffer
       gl.bindBuffer(gl.ARRAY_BUFFER, arcInstanceBuffer)
-      const arcStride = 12 * 4 // 12 floats * 4 bytes
+      const arcStride = 14 * 4 // 14 floats * 4 bytes
 
       setupInstancedAttribute(arcAttribs[ARC_aArcFrom], 3, arcStride, 0, 1)
       setupInstancedAttribute(arcAttribs[ARC_aArcTo], 3, arcStride, 12, 1)
@@ -495,12 +549,13 @@ export default (canvas, opts) => {
       setupInstancedAttribute(arcAttribs[ARC_aArcWidth], 1, arcStride, 28, 1)
       setupInstancedAttribute(arcAttribs[ARC_aArcColor], 3, arcStride, 32, 1)
       setupInstancedAttribute(arcAttribs[ARC_aHasColor], 1, arcStride, 44, 1)
+      setupInstancedAttribute(arcAttribs[ARC_aArcProgress], 2, arcStride, 48, 1)
 
       // Set uniforms
       gl.uniform1f(arcUniforms[ARC_phi], phi)
       gl.uniform1f(arcUniforms[ARC_theta], theta)
       gl.uniform2f(arcUniforms[ARC_uResolution], canvas.width, canvas.height)
-      gl.uniform1f(arcUniforms[ARC_scale], scaleOpt)
+      gl.uniform1f(arcUniforms[ARC_scale], scale)
       gl.uniform2f(
         arcUniforms[ARC_offset],
         offsetOpt[0] * dpr,
@@ -508,6 +563,7 @@ export default (canvas, opts) => {
       )
       gl.uniform3fv(arcUniforms[ARC_arcColor], arcColor)
       gl.uniform1f(arcUniforms[ARC_markerElevation], markerElevation)
+      gl.uniform1f(arcUniforms[ARC_flatten], flatten)
 
       // Draw arcs using TRIANGLE_STRIP
       if (webgl2) {
@@ -594,7 +650,7 @@ export default (canvas, opts) => {
         canvas.width,
         canvas.height,
       )
-      gl.uniform1f(markerUniforms[MARKER_scale], scaleOpt)
+      gl.uniform1f(markerUniforms[MARKER_scale], scale)
       gl.uniform2f(
         markerUniforms[MARKER_offset],
         offsetOpt[0] * dpr,
@@ -602,6 +658,7 @@ export default (canvas, opts) => {
       )
       gl.uniform3fv(markerUniforms[MARKER_markerColor], markerColor)
       gl.uniform1f(markerUniforms[MARKER_markerElevation], markerElevation)
+      gl.uniform1f(markerUniforms[MARKER_flatten], flatten)
 
       drawInstanced(markers.length)
     }
