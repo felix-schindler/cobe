@@ -703,6 +703,11 @@ export default (canvas, opts) => {
 
       // Clean up anchor elements
       anchorManager.r()
+
+      if (canvas.parentElement === wrapper) {
+        wrapper.parentElement?.insertBefore(canvas, wrapper)
+      }
+      wrapper.remove()
     },
   }
 }

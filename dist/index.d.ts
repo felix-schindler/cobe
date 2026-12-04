@@ -10,6 +10,11 @@ export interface Arc {
   to: [number, number]
   color?: [number, number, number]
   id?: string
+  /**
+   * How much of the arc is drawn, from 0 at `from` to 1 at `to` (default 1).
+   * A number draws from the start; a [start, end] range draws a segment.
+   */
+  progress?: number | [number, number]
 }
 
 export interface COBEOptions {
@@ -39,6 +44,8 @@ export interface COBEOptions {
   arcWidth?: number
   arcHeight?: number
   markerElevation?: number
+  /** Unrolls the globe into a flat map: 0 is a globe, 1 is a flat map. */
+  flatten?: number
 }
 
 export interface Globe {
